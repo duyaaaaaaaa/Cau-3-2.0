@@ -1,0 +1,4 @@
+kafka-python-ng==2.2.3
+yfinance>=0.2.54
+pandas>=2.2.0
+websockets>=13.0
