@@ -23,7 +23,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("market-producer")
 
-BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
+BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "redpanda:29092")
 TOPIC = os.getenv("KAFKA_TOPIC", "stock_ticks")
 DATA_MODE = os.getenv("DATA_MODE", "yahoo_replay").strip().lower()
 
@@ -42,6 +42,8 @@ ACTIVE_SYMBOLS = CRYPTO_SYMBOLS if DATA_MODE == "binance_crypto" else STOCK_SYMB
 
 REPLAY_INTERVAL_SECONDS = float(os.getenv("REPLAY_INTERVAL_SECONDS", "1.0"))
 LATE_EVENT_PROBABILITY = float(os.getenv("LATE_EVENT_PROBABILITY", "0.0"))
+CSV_PATH = os.getenv("CSV_PATH", "/data/replay_1m.csv")
+REPLAY_SPEED = float(os.getenv("REPLAY_SPEED", "60"))
 RETRY_DELAY_SECONDS = float(os.getenv("RETRY_DELAY_SECONDS", "3.0"))
 
 ALPACA_API_KEY = os.getenv("ALPACA_API_KEY", "").strip()
@@ -305,6 +307,102 @@ def run_yahoo_replay(producer: KafkaProducer) -> None:
             time.sleep(sleep_time)
 
 
+def run_csv_replay(producer: KafkaProducer) -> None:
+    """Replay 1m bars from CSV once, keeping the ORIGINAL event time.
+
+    REPLAY_SPEED=60 means one minute of market time per real second. Flink windows are driven by
+    event time, so 1s/5s/1m windows stay correct at any speed.
+    """
+    bars = pd.read_csv(CSV_PATH, parse_dates=["timestamp"])
+    bars = bars[bars["symbol"].isin(STOCK_SYMBOLS)]
+    bars = bars.rename(columns=str.capitalize).set_index("Timestamp").sort_index()
+    minutes = list(bars.groupby(level=0))
+    logger.info("Running in CSV_REPLAY mode: %d minutes from %s at %gx", len(minutes), CSV_PATH, REPLAY_SPEED)
+
+    start = time.monotonic()
+    for i, (minute, group) in enumerate(minutes):
+        ticks = {sym: expand_minute_bars_to_ticks(g) for sym, g in group.groupby("Symbol")}
+        for sec in range(60):
+            if not running:
+                return
+            ts_str = format_utc_timestamp(minute + timedelta(seconds=sec))
+            for sym, sym_ticks in ticks.items():
+                price, volume = sym_ticks[sec]
+                producer.send(
+                    TOPIC,
+                    key=sym,
+                    value={"symbol": sym, "price": price, "volume": volume, "timestamp": ts_str},
+                    partition=SYMBOL_TO_PARTITION[sym],
+                )
+            delay = start + (i * 60 + sec + 1) / REPLAY_SPEED - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+        logger.info("[CSV_REPLAY] minute %d/%d (%s) sent", i + 1, len(minutes), minute)
+
+    producer.flush()
+    logger.info("CSV replay finished. Idling (a second pass would be dropped by Flink as late data).")
+    while running:
+        time.sleep(1)
+
+
+async def run_yahoo_live_loop(producer: KafkaProducer) -> None:
+    """Stream live quotes from Yahoo Finance WebSocket (no API key, only while the US market trades)."""
+    last_day_volume: Dict[str, int] = {}
+    last_logged = time.monotonic()
+    sent = 0
+    logger.info("Running in YAHOO_LIVE mode -> symbols=%s", STOCK_SYMBOLS)
+
+    while running:
+        client = yf.AsyncWebSocket(verbose=False)
+        try:
+            await client.subscribe(STOCK_SYMBOLS)
+            logger.info("Connected to Yahoo Finance live stream")
+            while running:
+                # client.listen() never resubscribes after a dropped connection, so read the socket directly
+                try:
+                    raw = await asyncio.wait_for(client._ws.recv(), timeout=60)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "No Yahoo quote for 60s. The US market is probably closed "
+                        "(open 09:30-16:00 New York time); use DATA_MODE=yahoo_replay or csv_replay."
+                    )
+                    continue
+                quote = client._decode_message(json.loads(raw).get("message", ""))
+                symbol = quote.get("id")
+                if symbol not in SYMBOL_TO_PARTITION or "price" not in quote or "time" not in quote:
+                    continue
+
+                # Yahoo sends cumulative day volume; the difference is what traded since the last quote
+                day_volume = int(quote.get("day_volume", 0))
+                previous = last_day_volume.get(symbol, day_volume)
+                last_day_volume[symbol] = max(day_volume, previous)
+
+                event_time = datetime.fromtimestamp(int(quote["time"]) / 1000.0, tz=timezone.utc)
+                future = producer.send(
+                    TOPIC,
+                    key=symbol,
+                    value={
+                        "symbol": symbol,
+                        "price": round(float(quote["price"]), 4),
+                        "volume": max(0, day_volume - previous),
+                        "timestamp": format_utc_timestamp(event_time),
+                    },
+                    partition=SYMBOL_TO_PARTITION[symbol],
+                )
+                future.add_errback(lambda exc: logger.warning("Kafka send error: %s", exc))
+                sent += 1
+                if time.monotonic() - last_logged >= 5:
+                    logger.info("[YAHOO_LIVE] %d quotes sent, latest %s = %.2f", sent, symbol, quote["price"])
+                    last_logged = time.monotonic()
+        except Exception as exc:
+            if not running:
+                break
+            logger.warning("Yahoo stream interrupted (%s). Reconnecting in %.1fs...", exc, RETRY_DELAY_SECONDS)
+            await asyncio.sleep(RETRY_DELAY_SECONDS)
+        finally:
+            await client.close()
+
+
 async def run_alpaca_live_loop(producer: KafkaProducer) -> None:
     """Stream real-time stock trade ticks from Alpaca Market Data WebSocket v2."""
     if not ALPACA_API_KEY or not ALPACA_SECRET_KEY:
@@ -496,6 +594,10 @@ def main():
             asyncio.run(run_binance_crypto_loop(producer))
         elif DATA_MODE == "alpaca_live":
             asyncio.run(run_alpaca_live_loop(producer))
+        elif DATA_MODE == "yahoo_live":
+            asyncio.run(run_yahoo_live_loop(producer))
+        elif DATA_MODE == "csv_replay":
+            run_csv_replay(producer)
         else:
             run_yahoo_replay(producer)
     finally:

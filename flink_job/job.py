@@ -14,7 +14,7 @@ logger = logging.getLogger("flink-stock-streaming-job")
 
 
 def main():
-    kafka_bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:29092")
+    kafka_bootstrap = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "redpanda:29092")
     kafka_topic = os.getenv("KAFKA_TOPIC", "stock_ticks")
     kafka_group_id = os.getenv("KAFKA_GROUP_ID", "flink-stock-ticks-group")
     kafka_startup_mode = os.getenv("KAFKA_STARTUP_MODE", "earliest-offset")
@@ -80,7 +80,7 @@ def main():
             'username' = '{pg_user}',
             'password' = '{pg_password}',
             'driver' = 'org.postgresql.Driver',
-            'sink.buffer-flush.max-rows' = '5',
+            'sink.buffer-flush.max-rows' = '1000',
             'sink.buffer-flush.interval' = '1s',
             'sink.max-retries' = '5'
         )
